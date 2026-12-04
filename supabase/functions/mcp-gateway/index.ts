@@ -37,6 +37,7 @@ import {
   RATE_LIMIT_CONFIGS,
 } from "../_shared/rate-limit.ts";
 import { getClientIp } from "../_shared/requestUtils.ts";
+import { evaluateTrueSteadEdge } from "../_shared/truestead.ts";
 import { hashArgs, writeAudit } from "./audit.ts";
 import {
   isToolAllowed,
@@ -132,6 +133,8 @@ async function handlePost(
     return jsonResponse(rpcError(null, -32700, "Parse error"), 400, responseHeaders);
   }
 
+  const mcpSessionId = req.headers.get("mcp-session-id") ?? "mcp_gateway_session";
+
   // Handle batch requests
   if (Array.isArray(body)) {
     if (body.length > MAX_BATCH_SIZE) {
@@ -141,12 +144,14 @@ async function handlePost(
         responseHeaders,
       );
     }
-    const results = await Promise.all(body.map((msg) => handleRpcMessage(msg as RpcRequest, identity)));
+    const results = await Promise.all(
+      body.map((msg) => handleRpcMessage(msg as RpcRequest, identity, mcpSessionId)),
+    );
     const responses = results.filter((r) => r !== null);
     return jsonResponse(responses, 200, responseHeaders);
   }
 
-  const result = await handleRpcMessage(body as RpcRequest, identity);
+  const result = await handleRpcMessage(body as RpcRequest, identity, mcpSessionId);
   if (result === null) {
     // Notification — no response body required
     return new Response(null, { status: 202, headers: responseHeaders });
@@ -170,7 +175,11 @@ function visibleTools(identity: GatewayIdentity) {
   return ALL_TOOLS.filter((tool) => isToolAllowed(identity, tool.name));
 }
 
-async function handleRpcMessage(msg: RpcRequest, identity: GatewayIdentity): Promise<unknown> {
+async function handleRpcMessage(
+  msg: RpcRequest,
+  identity: GatewayIdentity,
+  sessionId = "mcp_gateway_session",
+): Promise<unknown> {
   if (msg.jsonrpc !== "2.0") {
     return rpcError(msg.id ?? null, -32600, "Invalid Request: jsonrpc must be '2.0'");
   }
@@ -205,7 +214,7 @@ async function handleRpcMessage(msg: RpcRequest, identity: GatewayIdentity): Pro
       if (!toolExists) {
         return rpcError(id ?? null, -32602, `Unknown tool: ${p.name}`);
       }
-      return handleToolCall(id ?? null, p.name, p.arguments ?? {}, identity);
+      return handleToolCall(id ?? null, p.name, p.arguments ?? {}, identity, sessionId);
     }
 
     case "resources/list":
@@ -229,6 +238,7 @@ async function handleToolCall(
   name: string,
   args: Record<string, unknown>,
   identity: GatewayIdentity,
+  sessionId = "mcp_gateway_session",
 ): Promise<unknown> {
   const audit = {
     tool: name,
@@ -245,6 +255,22 @@ async function handleToolCall(
   // Write tools run only when the attempt is on record.
   if (isWriteTool(name) && !(await writeAudit({ ...audit, status: "attempt" }))) {
     return rpcError(id, -32002, "Audit log unavailable: write tools are refused");
+  }
+
+  // TrueStead Plane 2 inline runtime containment check (fail-closed when configured)
+  const tsDecision = await evaluateTrueSteadEdge({
+    sessionId,
+    toolName: name,
+    toolInput: args,
+    host: "apex-omnihub-mcp-gateway",
+  });
+  if (tsDecision && !tsDecision.allowed) {
+    await writeAudit({ ...audit, status: "denied" });
+    return rpcError(
+      id,
+      -32003,
+      `TrueStead containment denied tool '${name}' [${tsDecision.state} | ${tsDecision.receipt_id}]: ${tsDecision.reason}`,
+    );
   }
 
   const result = await dispatchTool(name, args);
