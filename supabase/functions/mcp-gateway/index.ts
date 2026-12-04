@@ -26,6 +26,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { buildCorsHeaders } from "../_shared/cors.ts";
+import { evaluateTrueSteadEdge } from "../_shared/truestead.ts";
 import { isMcpGatewayAuthorized } from "./auth.ts";
 import { ALL_TOOLS, dispatchTool } from "./tools/registry.ts";
 
@@ -94,14 +95,16 @@ async function handlePost(req: Request, responseHeaders: HeadersInit): Promise<R
     return jsonResponse(rpcError(null, -32700, "Parse error"), 400, responseHeaders);
   }
 
+  const mcpSessionId = req.headers.get("mcp-session-id") ?? "mcp_gateway_session";
+
   // Handle batch requests
   if (Array.isArray(body)) {
-    const results = await Promise.all(body.map(handleRpcMessage));
+    const results = await Promise.all(body.map((m) => handleRpcMessage(m, mcpSessionId)));
     const responses = results.filter((r) => r !== null);
     return jsonResponse(responses, 200, responseHeaders);
   }
 
-  const result = await handleRpcMessage(body as RpcRequest);
+  const result = await handleRpcMessage(body as RpcRequest, mcpSessionId);
   if (result === null) {
     // Notification — no response body required
     return new Response(null, { status: 202, headers: responseHeaders });
@@ -120,7 +123,7 @@ interface RpcRequest {
   params?: unknown;
 }
 
-async function handleRpcMessage(msg: RpcRequest): Promise<unknown> {
+async function handleRpcMessage(msg: RpcRequest, sessionId = "mcp_gateway_session"): Promise<unknown> {
   if (msg.jsonrpc !== "2.0") {
     return rpcError(msg.id ?? null, -32600, "Invalid Request: jsonrpc must be '2.0'");
   }
@@ -154,6 +157,19 @@ async function handleRpcMessage(msg: RpcRequest): Promise<unknown> {
       const toolExists = ALL_TOOLS.some((t) => t.name === p.name);
       if (!toolExists) {
         return rpcError(id ?? null, -32602, `Unknown tool: ${p.name}`);
+      }
+      const tsDecision = await evaluateTrueSteadEdge({
+        sessionId,
+        toolName: p.name,
+        toolInput: p.arguments ?? {},
+        host: "apex-omnihub-mcp-gateway",
+      });
+      if (tsDecision && !tsDecision.allowed) {
+        return rpcError(
+          id ?? null,
+          -32003,
+          `TrueStead containment denied tool '${p.name}' [${tsDecision.state} | ${tsDecision.receipt_id}]: ${tsDecision.reason}`,
+        );
       }
       const result = await dispatchTool(p.name, p.arguments ?? {});
       return rpcOk(id!, result);

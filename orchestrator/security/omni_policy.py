@@ -24,6 +24,7 @@ from typing import Any
 from models.audit import AuditAction, AuditResourceType, AuditStatus, log_audit_event
 from models.man_mode import RiskLane
 from providers.database.factory import get_database_provider
+from security.truestead_guard import evaluate_truestead_containment
 
 logger = logging.getLogger(__name__)
 
@@ -175,9 +176,27 @@ async def evaluate_policy(ctx: dict[str, Any]) -> dict[str, Any]:
     """
     Evaluate policy and emit audit log (hashed payload).
 
-    Deterministic decision based on cached policies.
+    Deterministic decision based on cached policies, layered with TrueStead Plane 2
+    inline containment when TRUESTEAD_EDGE_URL is configured.
     """
     decision = await _evaluator.evaluate(ctx)
+
+    if decision["decision"] != "DENY":
+        ts_decision = await evaluate_truestead_containment(ctx)
+        if ts_decision is not None:
+            if ts_decision["decision"] == "DENY":
+                decision = ts_decision
+            else:
+                decision = {**decision, "truestead": ts_decision["truestead"]}
+
+    custom_fields: dict[str, Any] = {
+        "ctx_hash": _hash_ctx(ctx),
+        "policy_decision": decision["decision"],
+    }
+    ts_meta = decision.get("truestead")
+    if isinstance(ts_meta, dict):
+        custom_fields["truestead_state"] = ts_meta.get("state")
+        custom_fields["truestead_receipt_id"] = ts_meta.get("receipt_id")
 
     with contextlib.suppress(Exception):
         # Audit logging must never block policy enforcement; best-effort only.
@@ -188,7 +207,7 @@ async def evaluate_policy(ctx: dict[str, Any]) -> dict[str, Any]:
             resource_id=f"{decision['policy_name']}@{decision['policy_version']}",
             status=AuditStatus.SUCCESS,
             metadata=None,
-            custom_fields={"ctx_hash": _hash_ctx(ctx), "policy_decision": decision["decision"]},
+            custom_fields=custom_fields,
         )
 
     return decision

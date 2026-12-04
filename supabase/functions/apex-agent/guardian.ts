@@ -17,11 +17,15 @@
  * - For tool execution / high-risk context → always fail closed
  */
 
+import { evaluateTrueSteadEdge } from "../_shared/truestead.ts";
+
 interface ValidationResult {
   allowed: boolean;
   reason?: string;
   risk?: "low" | "medium" | "high";
   warning?: string;
+  truesteadReceiptId?: string;
+  truesteadState?: string;
 }
 
 interface GroqClassification {
@@ -75,6 +79,23 @@ export async function checkRequest(
     const localBlock = runDeterministicChecks(query);
     if (!localBlock.allowed) {
       return localBlock;
+    }
+
+    // 2b. TrueStead Plane 2 inline runtime containment (when TRUESTEAD_EDGE_URL is set)
+    const tsDecision = await evaluateTrueSteadEdge({
+      sessionId: "apex_agent_guardian",
+      toolName: "read_prompt",
+      toolInput: { query },
+      host: "apex-omnihub-apex-agent",
+    });
+    if (tsDecision && !tsDecision.allowed) {
+      return {
+        allowed: false,
+        reason: `truestead_${tsDecision.state.toLowerCase()}:${tsDecision.receipt_id}`,
+        risk: "high",
+        truesteadReceiptId: tsDecision.receipt_id,
+        truesteadState: tsDecision.state,
+      };
     }
 
     // 3. Groq JSON classification for ambiguous/unclear intent
